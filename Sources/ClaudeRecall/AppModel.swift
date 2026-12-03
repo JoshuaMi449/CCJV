@@ -54,6 +54,7 @@ final class AppModel: ObservableObject {
     private var archive = ArchiveDocument()
     private var watcher: SessionWatcher?
     private var liveSyncTask: Task<Void, Never>?
+    private var deferredArchiveTask: Task<Void, Never>?
     private var liveSyncFirstChange: Date?
     private var liveSyncPending = false
     private var isLiveSyncing = false
@@ -170,7 +171,8 @@ final class AppModel: ObservableObject {
             let syncResult = ArchiveStore.syncWithReport(
                 rawSessions: raw,
                 existing: existing,
-                maxBytes: AppSettings.archiveLimitBytes
+                maxBytes: AppSettings.archiveLimitBytes,
+                activeGrace: 45
             )
             let updated = syncResult.document
             let entries = ArchiveStore.searchEntries(for: updated, rawSessions: raw)
@@ -273,7 +275,21 @@ final class AppModel: ObservableObject {
                 if self.liveSyncPending {
                     self.scheduleLiveSyncIfIdle()
                 }
+                if syncResult.deferredIDs.isEmpty {
+                    self.deferredArchiveTask?.cancel()
+                } else {
+                    self.scheduleDeferredArchiveSync()
+                }
             }
+        }
+    }
+
+    private func scheduleDeferredArchiveSync() {
+        deferredArchiveTask?.cancel()
+        deferredArchiveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard !Task.isCancelled else { return }
+            self.handleSessionFilesChanged()
         }
     }
 

@@ -88,6 +88,9 @@ struct ArchiveSyncResult {
     var failedWriteIDs: [String] = []
     var evictedIDs: [String] = []
     var overQuota = false
+    /// Sessions whose archive rebuild was skipped because the file is still
+    /// being written. A later sync picks them up once they go quiet.
+    var deferredIDs: [String] = []
 }
 
 struct ArchiveHealth: Equatable {
@@ -468,7 +471,8 @@ enum ArchiveStore {
     static func syncWithReport(
         rawSessions: [SessionSummary],
         existing: ArchiveDocument,
-        maxBytes: Int64
+        maxBytes: Int64,
+        activeGrace: TimeInterval = 0
     ) -> ArchiveSyncResult {
         storeLock.lock()
         defer { storeLock.unlock() }
@@ -481,6 +485,7 @@ enum ArchiveStore {
         state.lastMaxBytes = maxBytes
         var byID: [String: ArchivedSession] = [:]
         var failedWriteIDs: [String] = []
+        var deferredIDs: [String] = []
 
         for session in existing.sessions {
             if state.suppressed[session.id] != nil {
@@ -498,6 +503,14 @@ enum ArchiveStore {
                old.mainSignature == mainSignature,
                old.subagentSignature == subagentSignature,
                (old.schema ?? 0) >= ArchiveSchema.current {
+                continue
+            }
+            if activeGrace > 0,
+               isRecentlyModified(session.fileURL, within: activeGrace) {
+                // The file is still being appended to. Rebuilding its archive
+                // parses the entire JSONL, which is expensive for long-running
+                // sessions. Wait until it goes quiet.
+                deferredIDs.append(session.id)
                 continue
             }
             guard let built = build(
@@ -525,7 +538,8 @@ enum ArchiveStore {
             document: sortedDocument(byID),
             failedWriteIDs: failedWriteIDs.sorted(),
             evictedIDs: eviction.evicted.sorted(),
-            overQuota: eviction.overQuota
+            overQuota: eviction.overQuota,
+            deferredIDs: deferredIDs.sorted()
         )
     }
 
@@ -834,6 +848,15 @@ enum ArchiveStore {
     }
 
     // MARK: - Signatures
+
+    private static func isRecentlyModified(_ url: URL, within seconds: TimeInterval) -> Bool {
+        guard let date = (try? url.resourceValues(
+            forKeys: [.contentModificationDateKey]
+        ))?.contentModificationDate else {
+            return false
+        }
+        return Date().timeIntervalSince(date) < seconds
+    }
 
     private static func mainSignature(_ session: SessionSummary) -> String {
         // Keep using the file's mtime for the archive signature even though
