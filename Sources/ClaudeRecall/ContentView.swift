@@ -3363,16 +3363,13 @@ private struct ProcessGroupView: View {
         return parts.joined(separator: " · ")
     }
 
+    /// While collapsed, only interactive question cards are shown. Ordinary
+    /// interim replies stay inside the process group, so a long turn reads as
+    /// a summary instead of a wall of steps until the user expands it.
     private var collapsedPreview: [ConversationItem] {
         turn.process.filter { item in
-            switch item {
-            case .assistant:
-                return true
-            case .tool(_, let info, _):
-                return info.name == "AskUserQuestion" && !info.prompts.isEmpty
-            default:
-                return false
-            }
+            guard case .tool(_, let info, _) = item else { return false }
+            return info.name == "AskUserQuestion" && !info.prompts.isEmpty
         }
     }
 
@@ -3530,9 +3527,6 @@ private struct ProcessGroupView: View {
             expandForImageFocus()
         }
         .onAppear {
-            if turn.isRunning && turn.answer == nil {
-                expanded = true
-            }
             expandForImageFocus()
         }
         .background {

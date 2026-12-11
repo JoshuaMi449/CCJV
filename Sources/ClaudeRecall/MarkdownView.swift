@@ -1,11 +1,20 @@
 import SwiftUI
 
+private enum MarkdownColumnAlignment {
+    case leading
+    case center
+    case trailing
+}
+
 private struct MarkdownBlock: Identifiable {
     enum Kind {
         case paragraph(String)
         case heading(Int, String)
         case code(String, String)
         case listItem(String, String, Int)
+        case taskItem(String, Bool, Int)
+        case quote(String)
+        case table(headers: [String], alignments: [MarkdownColumnAlignment], rows: [[String]])
         case rule
     }
 
@@ -96,11 +105,121 @@ struct MarkdownMessageView: View {
             }
             .padding(.leading, CGFloat(indent) * 12)
 
+        case .taskItem(let content, let checked, let indent):
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(checked ? Theme.accent : Theme.faint)
+                    .padding(.top, 2)
+                inlineText(content)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(checked ? Theme.faint : Theme.textSoft)
+                    .strikethrough(checked, color: Theme.faint)
+                    .lineSpacing(5.5)
+                    .textSelection(.enabled)
+            }
+            .padding(.leading, CGFloat(indent) * 12)
+
+        case .quote(let content):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Theme.accent.opacity(0.32))
+                    .frame(width: 3)
+                inlineText(content)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(5.5)
+                    .textSelection(.enabled)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
+        case .table(let headers, let alignments, let rows):
+            tableBlock(headers: headers, alignments: alignments, rows: rows)
+
         case .rule:
             Rectangle()
                 .fill(Theme.divider)
                 .frame(height: 1)
                 .padding(.vertical, 3)
+        }
+    }
+
+    private func tableBlock(
+        headers: [String],
+        alignments: [MarkdownColumnAlignment],
+        rows: [[String]]
+    ) -> some View {
+        let columns = max(headers.count, 1)
+        return Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                ForEach(0..<columns, id: \.self) { index in
+                    tableCell(
+                        headers[safe: index] ?? "",
+                        alignment: alignments[safe: index] ?? .leading,
+                        header: true,
+                        last: index == columns - 1
+                    )
+                }
+            }
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                GridRow {
+                    ForEach(0..<columns, id: \.self) { index in
+                        tableCell(
+                            row[safe: index] ?? "",
+                            alignment: alignments[safe: index] ?? .leading,
+                            header: false,
+                            last: index == columns - 1
+                        )
+                    }
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Theme.divider, lineWidth: 1)
+        }
+    }
+
+    private func tableCell(
+        _ text: String,
+        alignment: MarkdownColumnAlignment,
+        header: Bool,
+        last: Bool
+    ) -> some View {
+        inlineText(text)
+            .font(.system(size: 12.2, weight: header ? .semibold : .regular))
+            .foregroundStyle(header ? Theme.text : Theme.textSoft)
+            .multilineTextAlignment(textAlignment(alignment))
+            .lineSpacing(3)
+            .frame(minWidth: 56, maxWidth: 340, alignment: frameAlignment(alignment))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(header ? Theme.subtleFill : Color.clear)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(Theme.divider).frame(height: 1)
+            }
+            .overlay(alignment: .trailing) {
+                if !last {
+                    Rectangle().fill(Theme.divider).frame(width: 1)
+                }
+            }
+    }
+
+    private func textAlignment(_ alignment: MarkdownColumnAlignment) -> TextAlignment {
+        switch alignment {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    private func frameAlignment(_ alignment: MarkdownColumnAlignment) -> Alignment {
+        switch alignment {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
         }
     }
 
@@ -241,6 +360,31 @@ private enum MarkdownParser {
                 continue
             }
 
+            if trimmed.contains("|"),
+               index + 1 < lines.count,
+               isTableSeparator(lines[index + 1]) {
+                flushParagraph()
+                let headers = splitTableRow(line)
+                let alignments = splitTableRow(lines[index + 1]).map(columnAlignment(for:))
+                index += 2
+                var rows: [[String]] = []
+                while index < lines.count {
+                    let rowLine = lines[index]
+                    let rowTrimmed = rowLine.trimmingCharacters(in: .whitespaces)
+                    guard !rowTrimmed.isEmpty,
+                          rowTrimmed.contains("|"),
+                          !rowTrimmed.hasPrefix("```") else { break }
+                    rows.append(splitTableRow(rowLine))
+                    index += 1
+                }
+                blocks.append(MarkdownBlock(
+                    id: blockID,
+                    kind: .table(headers: headers, alignments: alignments, rows: rows)
+                ))
+                blockID += 1
+                continue
+            }
+
             if trimmed == "---" || trimmed == "***" || trimmed == "___" {
                 flushParagraph()
                 blocks.append(MarkdownBlock(id: blockID, kind: .rule))
@@ -263,6 +407,23 @@ private enum MarkdownParser {
             }
 
             let indent = (line.prefix { $0 == " " }.count) / 2
+            let taskPrefixes = ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] "]
+            if let taskPrefix = taskPrefixes.first(where: { trimmed.hasPrefix($0) }) {
+                flushParagraph()
+                let checked = taskPrefix.contains("[x]") || taskPrefix.contains("[X]")
+                blocks.append(MarkdownBlock(
+                    id: blockID,
+                    kind: .taskItem(
+                        String(trimmed.dropFirst(taskPrefix.count)),
+                        checked,
+                        indent
+                    )
+                ))
+                blockID += 1
+                index += 1
+                continue
+            }
+
             if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
                 flushParagraph()
                 blocks.append(MarkdownBlock(
@@ -289,11 +450,73 @@ private enum MarkdownParser {
                 continue
             }
 
+            if trimmed.hasPrefix(">") {
+                flushParagraph()
+                var quoteLines: [String] = []
+                while index < lines.count {
+                    let candidate = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard candidate.hasPrefix(">") else { break }
+                    var content = String(candidate.dropFirst())
+                    if content.hasPrefix(" ") { content.removeFirst() }
+                    quoteLines.append(content)
+                    index += 1
+                }
+                blocks.append(MarkdownBlock(
+                    id: blockID,
+                    kind: .quote(quoteLines.joined(separator: "\n"))
+                ))
+                blockID += 1
+                continue
+            }
+
             paragraph.append(line)
             index += 1
         }
 
         flushParagraph()
         return blocks
+    }
+
+    private static func isTableSeparator(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|") else { return false }
+        let cells = splitTableRow(trimmed)
+        guard !cells.isEmpty else { return false }
+        return cells.allSatisfy { cell in
+            let value = cell.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { return false }
+            let stripped = value.replacingOccurrences(of: ":", with: "")
+            return stripped.count >= 3 && stripped.allSatisfy { $0 == "-" }
+        }
+    }
+
+    private static func splitTableRow(_ line: String) -> [String] {
+        let escape = "\u{0001}"
+        var text = line
+            .replacingOccurrences(of: "\\|", with: escape)
+            .trimmingCharacters(in: .whitespaces)
+        if text.hasPrefix("|") { text.removeFirst() }
+        if text.hasSuffix("|") { text.removeLast() }
+        return text
+            .components(separatedBy: "|")
+            .map {
+                $0.replacingOccurrences(of: escape, with: "|")
+                    .trimmingCharacters(in: .whitespaces)
+            }
+    }
+
+    private static func columnAlignment(for cell: String) -> MarkdownColumnAlignment {
+        let value = cell.trimmingCharacters(in: .whitespaces)
+        let left = value.hasPrefix(":")
+        let right = value.hasSuffix(":")
+        if left && right { return .center }
+        if right { return .trailing }
+        return .leading
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
